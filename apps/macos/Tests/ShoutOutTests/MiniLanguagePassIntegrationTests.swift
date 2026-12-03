@@ -1,4 +1,5 @@
 import Foundation
+import MiniCleanup
 import ShoutOutCore
 import XCTest
 @testable import ShoutOut
@@ -90,7 +91,8 @@ final class MiniLanguagePassIntegrationTests: XCTestCase {
         let audit = try XCTUnwrap(result.miniCleanupScoreAudit)
         XCTAssertTrue(result.accepted)
         XCTAssertFalse(result.changed)
-        XCTAssertEqual(audit.deletionThreshold, 0.95)
+        XCTAssertEqual(audit.deletionThreshold, MiniCleanupEngine.deletionThreshold)
+        XCTAssertEqual(audit.deletionThreshold, 0.830675, accuracy: 1e-6)
         XCTAssertEqual(audit.wordScores.map(\.word),
                        ["Please", "keep", "the", "word", "period", "in", "this", "sentence."])
         XCTAssertTrue(audit.wordScores.allSatisfy { $0.deletionScore < audit.deletionThreshold })
@@ -105,6 +107,37 @@ final class MiniLanguagePassIntegrationTests: XCTestCase {
         let entry = try XCTUnwrap(TranscriptionHistoryStore(fileURL: fileURL).recentEntries.first)
         XCTAssertEqual(entry.languagePassInput, source)
         XCTAssertEqual(entry.miniCleanupScoreAudit, audit)
+    }
+
+    func testEttinDictationCasesThroughAppServiceWhenAssetsProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MINI_CLEANUP_ASSET_DIR"] else {
+            throw XCTSkip("Set MINI_CLEANUP_ASSET_DIR to run with the exported Ettin-17M model.")
+        }
+        let suite = "ShoutOut.EttinService.Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = MiniCleanupConfiguration.makeLanguagePassService(
+            defaults: defaults, miniModelDirectory: URL(fileURLWithPath: directory))
+        XCTAssertEqual(service.selectedModelID, "ettin-17m-crf-2026-11-21")
+        let cases = [
+            ("Okay, after the Imbiew meeting, remind me to go over go over these companies again",
+             "Okay, after the Imbiew meeting, remind me to go over these companies again"),
+            ("I guess is it just because, like, if it's going that long",
+             "I guess is it just because if it's going that long"),
+            ("There's no leak code like the other ones. Like, or it's just Imbue.",
+             "There's no leak code like the other ones. Or it's just Imbue."),
+            ("Do Ezra Apple, my email, use my engineering email", "Do Ezra Apple, my email, use my engineering email"),
+        ]
+        for (source, expected) in cases {
+            let result = await service.process(rawText: source, baseText: source)
+            XCTAssertNil(result.fallbackReason, source)
+            XCTAssertTrue(result.accepted, source)
+            XCTAssertEqual(result.modelID, MiniCleanupEngine.modelID)
+            XCTAssertEqual(result.finalText, expected)
+            let audit = try XCTUnwrap(result.miniCleanupScoreAudit)
+            XCTAssertEqual(audit.wordScores.count, source.split(whereSeparator: \.isWhitespace).count)
+        }
+        service.unload()
     }
 
     func testPrivateDevelopmentReplayThroughAppService() async throws {

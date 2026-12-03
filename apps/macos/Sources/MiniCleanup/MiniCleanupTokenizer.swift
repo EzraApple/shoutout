@@ -1,200 +1,194 @@
 import Foundation
 
-struct MiniCleanupWord: Sendable {
-    let range: Range<String.Index>
-    let text: String
+/// One content token and the UTF-16 offset of its first non-whitespace character (-1 when it has none).
+struct MiniCleanupToken: Equatable, Sendable {
+    let id: Int32
+    let anchor: Int
 }
 
-public struct MiniCleanupWindow: Sendable, Encodable {
-    public let inputIDs: [Int32]
-    public let attentionMask: [Int32]
-    public let firstPositions: [Int: Int]
-}
-
+/// Byte-level BPE matching the Hugging Face `tokenizer.json` used by Ettin/ModernBERT: NFC input, added-token
+/// splitting (leftmost-longest), the GPT-2 ByteLevel pre-tokenizer (no prefix space), and BPE merges without
+/// unknown tokens or dropout. Returns content tokens only; the engine adds [CLS]/[SEP] per window.
 struct MiniCleanupTokenizer: Sendable {
-    static let maxLength = 256
-    static let overlap = 64
+    typealias Cache = [String: [Piece]]
 
-    let vocabulary: [String: Int32]
-    let unknownID: Int32
-    let classID: Int32
-    let separatorID: Int32
-    let paddingID: Int32
-
-    init(vocabularyText: String) throws {
-        var vocabulary: [String: Int32] = [:]
-        for (index, token) in vocabularyText.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let value = String(token).trimmingCharacters(in: .newlines)
-            if !value.isEmpty { vocabulary[value] = Int32(index) }
-        }
-        guard let unknownID = vocabulary["[UNK]"], let classID = vocabulary["[CLS]"],
-              let separatorID = vocabulary["[SEP]"], let paddingID = vocabulary["[PAD]"] else {
-            throw MiniCleanupError.invalidVocabulary
-        }
-        self.vocabulary = vocabulary
-        self.unknownID = unknownID
-        self.classID = classID
-        self.separatorID = separatorID
-        self.paddingID = paddingID
+    struct Piece: Sendable {
+        let id: Int32
+        let byteStart: Int
+        let byteCount: Int
     }
 
-    func words(in source: String) -> [MiniCleanupWord] {
-        var words: [MiniCleanupWord] = []
-        let scalars = source.unicodeScalars
-        var index = scalars.startIndex
-        while index < scalars.endIndex {
-            if Self.isWhitespace(scalars[index]) {
-                index = scalars.index(after: index)
+    private let vocabulary: [String: Int32]
+    private let mergeRanks: [String: Int]
+    private let addedTokensByFirstUnit: [UInt16: [(units: [UInt16], id: Int32)]]
+    private let byteToUnicode: [String]
+    private let pretokenizer: NSRegularExpression
+
+    init(tokenizerJSON data: Data) throws {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let model = root["model"] as? [String: Any], model["type"] as? String == "BPE",
+              let rawVocabulary = model["vocab"] as? [String: Int],
+              let rawMerges = model["merges"] as? [Any],
+              let addedTokens = root["added_tokens"] as? [[String: Any]] else {
+            throw MiniCleanupError.invalidTokenizer
+        }
+        var vocabulary = rawVocabulary.mapValues(Int32.init)
+        var ranks: [String: Int] = [:]
+        for (rank, merge) in rawMerges.enumerated() {
+            let pair = (merge as? [String]) ?? (merge as? String)?.split(separator: " ").map(String.init)
+            guard let pair, pair.count == 2, vocabulary[pair[0] + pair[1]] != nil else {
+                throw MiniCleanupError.invalidTokenizer
+            }
+            ranks[pair[0] + " " + pair[1]] = rank
+        }
+        var added: [UInt16: [(units: [UInt16], id: Int32)]] = [:]
+        for entry in addedTokens {
+            guard let content = entry["content"] as? String, let id = entry["id"] as? Int,
+                  let firstUnit = content.utf16.first else { throw MiniCleanupError.invalidTokenizer }
+            vocabulary[content] = Int32(id)
+            added[firstUnit, default: []].append((Array(content.utf16), Int32(id)))
+        }
+        for key in added.keys { added[key]?.sort { $0.units.count > $1.units.count } }
+        let byteToUnicode = Self.makeByteToUnicode()
+        // Every byte that can occur in valid UTF-8 needs a token (0xC0, 0xC1, and 0xF5-0xFF never occur).
+        let utf8Bytes = (0..<256).filter { $0 != 0xC0 && $0 != 0xC1 && $0 < 0xF5 }
+        guard utf8Bytes.allSatisfy({ vocabulary[byteToUnicode[$0]] != nil }) else {
+            throw MiniCleanupError.invalidTokenizer
+        }
+
+        self.vocabulary = vocabulary
+        self.mergeRanks = ranks
+        self.addedTokensByFirstUnit = added
+        self.byteToUnicode = byteToUnicode
+        self.pretokenizer = try NSRegularExpression(
+            pattern: #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#)
+    }
+
+    /// `text` must already be NFC so token anchors and word offsets agree.
+    func encode(_ text: String, cache: inout Cache) -> [MiniCleanupToken] {
+        let units = Array(text.utf16)
+        var tokens: [MiniCleanupToken] = []
+        tokens.reserveCapacity(units.count / 3 + 4)
+        var segmentStart = 0
+        var position = 0
+        while position < units.count {
+            guard let match = addedToken(in: units, at: position) else {
+                position += 1
                 continue
             }
-            let start = index
-            repeat { index = scalars.index(after: index) }
-            while index < scalars.endIndex && !Self.isWhitespace(scalars[index])
-            words.append(MiniCleanupWord(range: start..<index, text: String(source[start..<index])))
+            if segmentStart < position { encodeSegment(units, segmentStart..<position, cache: &cache, into: &tokens) }
+            let range = position..<(position + match.length)
+            tokens.append(MiniCleanupToken(id: match.id, anchor: Self.firstNonSpaceOffset(units, range)))
+            position = range.upperBound
+            segmentStart = position
         }
-        return words
+        if segmentStart < units.count { encodeSegment(units, segmentStart..<units.count, cache: &cache, into: &tokens) }
+        return tokens
     }
 
-    func windows(for words: [MiniCleanupWord]) throws -> [MiniCleanupWindow] {
-        guard !words.isEmpty else { return [] }
-        var tokenIDs: [Int32] = []
-        var wordIDs: [Int] = []
-        for (wordIndex, word) in words.enumerated() {
-            for id in tokenize(word.text) {
-                tokenIDs.append(id)
-                wordIDs.append(wordIndex)
-            }
-        }
-        guard !tokenIDs.isEmpty else { throw MiniCleanupError.missingPrediction }
-
-        let contentLength = Self.maxLength - 2
-        var windows: [MiniCleanupWindow] = []
-        var covered = Set<Int>()
-        var start = 0
-        while start < tokenIDs.count {
-            let end = min(start + contentLength, tokenIDs.count)
-            let ids = [classID] + Array(tokenIDs[start..<end]) + [separatorID]
-            var firstPositions: [Int: Int] = [:]
-            for offset in 0..<(end - start) {
-                let wordIndex = wordIDs[start + offset]
-                if firstPositions[wordIndex] == nil { firstPositions[wordIndex] = offset + 1 }
-            }
-            covered.formUnion(firstPositions.keys)
-            windows.append(MiniCleanupWindow(
-                inputIDs: ids,
-                attentionMask: Array(repeating: 1, count: ids.count),
-                firstPositions: firstPositions
-            ))
-            if end == tokenIDs.count { break }
-            start = end - Self.overlap
-        }
-        guard covered.count == words.count else { throw MiniCleanupError.missingPrediction }
-        return windows
+    func encode(_ text: String) -> [MiniCleanupToken] {
+        var cache = Cache()
+        return encode(text, cache: &cache)
     }
 
-    private func tokenize(_ word: String) -> [Int32] {
-        let specialTokens = ["[UNK]", "[SEP]", "[PAD]", "[CLS]", "[MASK]"]
-        var remaining = word[...]
-        var ids: [Int32] = []
-        while !remaining.isEmpty {
-            let nextSpecial = specialTokens.compactMap { token -> (Range<String.Index>, String)? in
-                guard let range = remaining.range(of: token) else { return nil }
-                return (range, token)
-            }.min { $0.0.lowerBound < $1.0.lowerBound }
-            guard let (range, token) = nextSpecial else {
-                ids.append(contentsOf: tokenizeBasic(String(remaining)))
-                break
-            }
-            ids.append(contentsOf: tokenizeBasic(String(remaining[..<range.lowerBound])))
-            if let id = vocabulary[token] { ids.append(id) }
-            remaining = remaining[range.upperBound...]
+    private func addedToken(in units: [UInt16], at position: Int) -> (id: Int32, length: Int)? {
+        guard let candidates = addedTokensByFirstUnit[units[position]] else { return nil }
+        for candidate in candidates where position + candidate.units.count <= units.count
+            && units[position..<(position + candidate.units.count)].elementsEqual(candidate.units) {
+            return (candidate.id, candidate.units.count)
         }
-        return ids
+        return nil
     }
 
-    private func tokenizeBasic(_ word: String) -> [Int32] {
-        var cleaned = ""
-        for scalar in word.unicodeScalars {
-            if scalar.value == 0 || scalar.value == 0xFFFD || Self.isControl(scalar) { continue }
-            if Self.isWhitespace(scalar) {
-                cleaned.append(" ")
-            } else if Self.isChinese(scalar) {
-                cleaned.append(" ")
-                cleaned.unicodeScalars.append(scalar)
-                cleaned.append(" ")
-            } else {
-                cleaned.unicodeScalars.append(scalar)
+    private func encodeSegment(_ units: [UInt16], _ range: Range<Int>, cache: inout Cache,
+                               into tokens: inout [MiniCleanupToken]) {
+        let segment = String(utf16CodeUnits: Array(units[range]), count: range.count)
+        let nsSegment = segment as NSString
+        for match in pretokenizer.matches(in: segment, range: NSRange(location: 0, length: nsSegment.length)) {
+            let piece = nsSegment.substring(with: match.range)
+            let pieceStart = range.lowerBound + match.range.location
+            // Each UTF-8 byte of the piece maps to its scalar's UTF-16 offset and whitespace-ness.
+            var byteOffsets: [Int] = []
+            var byteIsSpace: [Bool] = []
+            var utf16Offset = 0
+            for scalar in piece.unicodeScalars {
+                let isSpace = MiniCleanupText.isPythonSpace(scalar)
+                for _ in 0..<String(scalar).utf8.count {
+                    byteOffsets.append(pieceStart + utf16Offset)
+                    byteIsSpace.append(isSpace)
+                }
+                utf16Offset += scalar.utf16.count
+            }
+            for token in pieces(for: piece, cache: &cache) {
+                let bytes = token.byteStart..<(token.byteStart + token.byteCount)
+                let anchor = bytes.first { !byteIsSpace[$0] }.map { byteOffsets[$0] } ?? -1
+                tokens.append(MiniCleanupToken(id: token.id, anchor: anchor))
             }
         }
+    }
 
-        var ids: [Int32] = []
-        for basic in cleaned.unicodeScalars.split(whereSeparator: { Self.isWhitespace($0) }) {
-            let normalized = basic.map(String.init).joined().lowercased().decomposedStringWithCanonicalMapping
-                .unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
-                .map(String.init).joined()
-            var segment = ""
-            for scalar in normalized.unicodeScalars {
-                if Self.isPunctuation(scalar) {
-                    if !segment.isEmpty { ids.append(contentsOf: wordPieces(segment)); segment = "" }
-                    ids.append(contentsOf: wordPieces(String(scalar)))
-                } else {
-                    segment.unicodeScalars.append(scalar)
+    /// Merges one pre-token; every merge result is validated against the vocabulary at load time.
+    private func pieces(for piece: String, cache: inout Cache) -> [Piece] {
+        if let cached = cache[piece] { return cached }
+        var symbols = piece.utf8.map { (text: byteToUnicode[Int($0)], byteCount: 1) }
+        while symbols.count > 1 {
+            var bestRank = Int.max
+            var bestIndex = -1
+            for index in 0..<(symbols.count - 1) {
+                if let rank = mergeRanks[symbols[index].text + " " + symbols[index + 1].text], rank < bestRank {
+                    bestRank = rank
+                    bestIndex = index
                 }
             }
-            if !segment.isEmpty { ids.append(contentsOf: wordPieces(segment)) }
-        }
-        return ids
-    }
-
-    private func wordPieces(_ token: String) -> [Int32] {
-        let scalars = Array(token.unicodeScalars)
-        guard scalars.count <= 100 else { return [unknownID] }
-        var pieces: [Int32] = []
-        var start = 0
-        while start < scalars.count {
-            var match: (Int32, Int)?
-            for end in stride(from: scalars.count, through: start + 1, by: -1) {
-                let candidate = (start == 0 ? "" : "##") + scalars[start..<end].map(String.init).joined()
-                if let id = vocabulary[candidate] { match = (id, end); break }
+            if bestIndex < 0 { break }
+            let left = symbols[bestIndex].text
+            let right = symbols[bestIndex + 1].text
+            var merged: [(text: String, byteCount: Int)] = []
+            merged.reserveCapacity(symbols.count)
+            var index = 0
+            while index < symbols.count {
+                if index + 1 < symbols.count, symbols[index].text == left, symbols[index + 1].text == right {
+                    merged.append((left + right, symbols[index].byteCount + symbols[index + 1].byteCount))
+                    index += 2
+                } else {
+                    merged.append(symbols[index])
+                    index += 1
+                }
             }
-            guard let (id, end) = match else { return [unknownID] }
-            pieces.append(id)
-            start = end
+            symbols = merged
         }
-        return pieces
-    }
-
-    private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
-        let value = scalar.value
-        return (0x09...0x0D).contains(value) || (0x1C...0x20).contains(value)
-            || value == 0x85 || value == 0xA0 || value == 0x1680
-            || (0x2000...0x200A).contains(value) || value == 0x2028 || value == 0x2029
-            || value == 0x202F || value == 0x205F || value == 0x3000
-    }
-
-    private static func isControl(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .control, .format: return !isWhitespace(scalar)
-        default: return false
+        var result: [Piece] = []
+        var start = 0
+        for symbol in symbols {
+            result.append(Piece(id: vocabulary[symbol.text] ?? -1, byteStart: start, byteCount: symbol.byteCount))
+            start += symbol.byteCount
         }
+        if cache.count < 50_000 { cache[piece] = result }
+        return result
     }
 
-    private static func isChinese(_ scalar: Unicode.Scalar) -> Bool {
-        let value = scalar.value
-        return (0x4E00...0x9FFF).contains(value) || (0x3400...0x4DBF).contains(value)
-            || (0x20000...0x2A6DF).contains(value) || (0x2A700...0x2B73F).contains(value)
-            || (0x2B740...0x2B81F).contains(value) || (0x2B820...0x2CEAF).contains(value)
-            || (0xF900...0xFAFF).contains(value) || (0x2F800...0x2FA1F).contains(value)
-    }
-
-    private static func isPunctuation(_ scalar: Unicode.Scalar) -> Bool {
-        let value = scalar.value
-        if (33...47).contains(value) || (58...64).contains(value)
-            || (91...96).contains(value) || (123...126).contains(value) { return true }
-        switch scalar.properties.generalCategory {
-        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
-             .initialPunctuation, .finalPunctuation, .otherPunctuation: return true
-        default: return false
+    private static func makeByteToUnicode() -> [String] {
+        var bytes = Array(33...126) + Array(161...172) + Array(174...255)
+        var codes = bytes
+        var next = 0
+        for byte in 0..<256 where !bytes.contains(byte) {
+            bytes.append(byte)
+            codes.append(256 + next)
+            next += 1
         }
+        var table = [String](repeating: "", count: 256)
+        for (byte, code) in zip(bytes, codes) {
+            table[byte] = Unicode.Scalar(UInt32(code)).map { String(Character($0)) } ?? ""
+        }
+        return table
+    }
+
+    private static func firstNonSpaceOffset(_ units: [UInt16], _ range: Range<Int>) -> Int {
+        var offset = range.lowerBound
+        for scalar in String(utf16CodeUnits: Array(units[range]), count: range.count).unicodeScalars {
+            if !MiniCleanupText.isPythonSpace(scalar) { return offset }
+            offset += scalar.utf16.count
+        }
+        return -1
     }
 }

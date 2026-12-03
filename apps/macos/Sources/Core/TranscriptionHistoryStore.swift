@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 
 public struct MiniCleanupScoreAudit: Codable, Equatable, Sendable {
     public struct WordScore: Codable, Equatable, Sendable {
@@ -85,7 +86,10 @@ public final class TranscriptionHistoryStore: ObservableObject {
     @Published public private(set) var entries: [TranscriptionHistoryEntry]
 
     private let fileURL: URL
+    /// Uncapped, append-only JSON Lines copy of every recorded entry, beside the capped history file.
+    public let archiveURL: URL
     private let maxEntries: Int
+    private static let logger = Logger(subsystem: "com.ezraapple.shoutout", category: "TranscriptionHistory")
 
     public var recentEntries: [TranscriptionHistoryEntry] {
         entries.sorted { $0.date > $1.date }
@@ -93,6 +97,8 @@ public final class TranscriptionHistoryStore: ObservableObject {
 
     public init(fileURL: URL, maxEntries: Int = 200) {
         self.fileURL = fileURL
+        self.archiveURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("transcription-history-archive.jsonl")
         self.maxEntries = max(1, maxEntries)
         self.entries = Self.loadEntries(fileURL: fileURL)
             .sorted { $0.date > $1.date }
@@ -136,33 +142,54 @@ public final class TranscriptionHistoryStore: ObservableObject {
             return
         }
 
-        entries.insert(
-            TranscriptionHistoryEntry(
-                date: date,
-                text: normalizedText,
-                wordCount: Self.countWords(in: normalizedText),
-                duration: max(duration, 0),
-                model: model,
-                languagePassInput: miniCleanupScoreAudit == nil
-                    ? Self.normalizedOptionalText(languagePassInput)
-                    : languagePassInput,
-                languagePassCandidate: Self.normalizedOptionalText(languagePassCandidate),
-                languagePassOutput: Self.normalizedOptionalText(languagePassOutput),
-                languagePassAccepted: languagePassAccepted,
-                languagePassFallbackReason: Self.normalizedOptionalText(languagePassFallbackReason),
-                languagePassStyle: Self.normalizedOptionalText(languagePassStyle),
-                languagePassModel: Self.normalizedOptionalText(languagePassModel),
-                miniCleanupScoreAudit: miniCleanupScoreAudit
-            ),
-            at: 0
+        let entry = TranscriptionHistoryEntry(
+            date: date,
+            text: normalizedText,
+            wordCount: Self.countWords(in: normalizedText),
+            duration: max(duration, 0),
+            model: model,
+            languagePassInput: miniCleanupScoreAudit == nil
+                ? Self.normalizedOptionalText(languagePassInput)
+                : languagePassInput,
+            languagePassCandidate: Self.normalizedOptionalText(languagePassCandidate),
+            languagePassOutput: Self.normalizedOptionalText(languagePassOutput),
+            languagePassAccepted: languagePassAccepted,
+            languagePassFallbackReason: Self.normalizedOptionalText(languagePassFallbackReason),
+            languagePassStyle: Self.normalizedOptionalText(languagePassStyle),
+            languagePassModel: Self.normalizedOptionalText(languagePassModel),
+            miniCleanupScoreAudit: miniCleanupScoreAudit
         )
+        entries.insert(entry, at: 0)
         entries = Array(entries.prefix(maxEntries))
+        appendToArchive(entry)
         try save()
     }
 
     public func clear() throws {
         entries = []
         try save()
+    }
+
+    /// Archive failures are logged and never block dictation or the capped history save.
+    private func appendToArchive(_ entry: TranscriptionHistoryEntry) {
+        do {
+            try FileManager.default.createDirectory(
+                at: archiveURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            var line = try encoder.encode(entry)
+            line.append(0x0A)
+            let descriptor = open(archiveURL.path, O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: line)
+        } catch {
+            Self.logger.error("history archive append failed: \(String(describing: error), privacy: .public)")
+        }
     }
 
     private func save() throws {

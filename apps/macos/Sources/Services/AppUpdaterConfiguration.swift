@@ -30,7 +30,7 @@ enum AppUpdaterConfiguration {
     }
 
     static var statusText: String {
-        if MiniTrialConfiguration.isEnabled { return "Updates disabled for Mini trial" }
+        if MiniTrialConfiguration.isEnabled { return "Updates disabled for \(MiniTrialConfiguration.appName)" }
         if Bundle.main.object(forInfoDictionaryKey: "ShoutOutLocalTrial") as? Bool == true {
             return "Local trial; automatic updates disabled"
         }

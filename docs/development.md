@@ -4,7 +4,7 @@
 
 Use an Apple Silicon Mac with macOS 15 or later, Xcode with the Metal toolchain, and Swift 6.2 or newer. Check `swift --version` before building; the app’s deployment target remains macOS 15.
 
-The asset build also needs Python 3 and Pillow. Fetch the frozen Mini assets once, then point `MINI_CLEANUP_ASSET_DIR` at that directory. The download and each asset have pinned hashes. The app builder copies only `mini-fixed256.mlpackage`, `vocab.txt`, and `tokenizer-config.json`; users receive them inside the app. From the repository root:
+The asset build also needs Python 3 and Pillow. Fetch the frozen Mini assets once, then point `MINI_CLEANUP_ASSET_DIR` at that directory. The download and each asset have pinned hashes. The app builder copies only `ettin17m-multi-fp16.mlpackage`, `head_and_crf.json`, `tokenizer/tokenizer.json`, and `tokenizer/tokenizer_config.json`; users receive them inside the app. From the repository root:
 
 ```sh
 python3 -m venv .venv

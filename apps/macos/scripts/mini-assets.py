@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify and stage the three frozen Mini cleanup assets."""
+"""Verify, stage, and fetch the frozen Mini cleanup assets."""
 
 import argparse
 import hashlib
@@ -11,11 +11,24 @@ import urllib.request
 import zipfile
 
 
-VOCAB_SHA256 = "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
-CONFIG_SHA256 = "7a248d081af1990bbbb20e98f58f07759f13991aec65a97858bdfd593697efc8"
-PACKAGE_SHA256 = "6c62bb511b9f639998907e578b062d1932e6c79ad55dea6c94fa47f79edc93f5"
-ARCHIVE_URL = "https://downloads.shoutout.sh/models/native-mini-2026-10-21-9643d8c47fc0.zip"
-ARCHIVE_SHA256 = "9643d8c47fc0f15440fc0a8247055393a4845c39a09f965de275985e4e8ceece"
+PACKAGE_NAME = "ettin17m-multi-fp16.mlpackage"
+HEAD_NAME = "head_and_crf.json"
+TOKENIZER_NAME = "tokenizer/tokenizer.json"
+TOKENIZER_CONFIG_NAME = "tokenizer/tokenizer_config.json"
+
+PACKAGE_SHA256 = "abb792ec250f375725f2b9a5fa5c805b566837ce37edcea6f86d37d60aeee47a"
+HEAD_SHA256 = "9795ac969f649e77c4883bbfc09a3ca49e5c71cdb877c89e18c9b73a7b2231b1"
+TOKENIZER_SHA256 = "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30"
+TOKENIZER_CONFIG_SHA256 = "2966a59b9e9cf122279aec1249e22e5bc7ad8430c754e95031b13fd128d4e560"
+
+ARCHIVE_URL = "https://downloads.shoutout.sh/models/ettin-17m-crf-2026-11-21-4a0ee0e511d4.zip"
+ARCHIVE_SHA256 = "4a0ee0e511d478cfd47bdba5a442cc9054c9ca9c83ce0e37f575e25a979281fb"
+
+EXPECTED_FILES = (
+    (HEAD_NAME, HEAD_SHA256),
+    (TOKENIZER_NAME, TOKENIZER_SHA256),
+    (TOKENIZER_CONFIG_NAME, TOKENIZER_CONFIG_SHA256),
+)
 
 
 def file_sha256(path: pathlib.Path) -> str:
@@ -45,18 +58,18 @@ def package_sha256(root: pathlib.Path) -> str:
 def verify(root: pathlib.Path) -> None:
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
         raise ValueError("Mini asset directory must be an absolute, non-symlink directory")
-    package = root / "mini-fixed256.mlpackage"
-    vocab = root / "vocab.txt"
-    config = root / "tokenizer-config.json"
+    package = root / PACKAGE_NAME
     if package.is_symlink() or not package.is_dir():
         raise ValueError("Frozen Mini model package is missing or is a symlink")
-    for path in (vocab, config):
+    tokenizer_dir = root / "tokenizer"
+    if tokenizer_dir.is_symlink() or not tokenizer_dir.is_dir():
+        raise ValueError("Frozen Mini tokenizer directory is missing or is a symlink")
+    for relative_name, expected_sha in EXPECTED_FILES:
+        path = root / relative_name
         if path.is_symlink() or not path.is_file():
-            raise ValueError(f"Frozen Mini asset is missing or is a symlink: {path.name}")
-    if file_sha256(vocab) != VOCAB_SHA256:
-        raise ValueError("Mini vocabulary hash differs from the frozen model")
-    if file_sha256(config) != CONFIG_SHA256:
-        raise ValueError("Mini tokenizer config hash differs from the frozen model")
+            raise ValueError(f"Frozen Mini asset is missing or is a symlink: {relative_name}")
+        if file_sha256(path) != expected_sha:
+            raise ValueError(f"Mini asset hash differs from the frozen model: {relative_name}")
     if package_sha256(package) != PACKAGE_SHA256:
         raise ValueError("Mini package hash differs from the frozen model")
 
@@ -69,9 +82,10 @@ def stage(source: pathlib.Path, destination: pathlib.Path) -> None:
         raise ValueError("Mini asset destination parent is missing or is a symlink")
     with tempfile.TemporaryDirectory(prefix=".mini-assets-", dir=destination.parent) as temporary:
         staged = pathlib.Path(temporary)
-        shutil.copytree(source / "mini-fixed256.mlpackage", staged / "mini-fixed256.mlpackage")
-        shutil.copy2(source / "vocab.txt", staged / "vocab.txt")
-        shutil.copy2(source / "tokenizer-config.json", staged / "tokenizer-config.json")
+        shutil.copytree(source / PACKAGE_NAME, staged / PACKAGE_NAME)
+        (staged / "tokenizer").mkdir()
+        for relative_name, _ in EXPECTED_FILES:
+            shutil.copy2(source / relative_name, staged / relative_name)
         verify(staged)
         staged.rename(destination)
 
@@ -98,7 +112,7 @@ def fetch(destination: pathlib.Path) -> None:
                 path = pathlib.PurePosixPath(entry.filename)
                 if path.is_absolute() or ".." in path.parts:
                     raise ValueError("Mini archive contains an invalid path")
-                if path.parts[0] not in ("mini-fixed256.mlpackage", "vocab.txt", "tokenizer-config.json", "MiniCleanupNotices"):
+                if path.parts[0] not in (PACKAGE_NAME, HEAD_NAME, "tokenizer", "MiniCleanupNotices"):
                     raise ValueError("Mini archive contains an unexpected asset")
             source.extractall(extracted)
         stage(extracted, destination)

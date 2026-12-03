@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 
 enum MiniCleanupError: Error {
-    case invalidVocabulary
+    case invalidTokenizer
     case invalidModelOutput
     case missingPrediction
     case unexpectedModelAssets
@@ -14,6 +14,7 @@ public struct MiniCleanupResult: Sendable {
     public let finalText: String
     public let fallbackReason: String?
     public let elapsedMilliseconds: Double
+    /// One entry per source word: its Viterbi-span-locked deletion probability (0 outside predicted spans).
     public let wordScores: [(word: String, deletionScore: Double)]?
     public let windows: [MiniCleanupWindow]
 
@@ -21,62 +22,102 @@ public struct MiniCleanupResult: Sendable {
     public var windowCount: Int { windows.count }
 }
 
-public actor MiniCleanupEngine {
-    public static let modelID = "native-mini-2026-10-21"
-    public static let deletionThreshold = 0.95
+/// One encoder window: [CLS] + content tokens + [SEP], padded to `width` for the matching Core ML function.
+public struct MiniCleanupWindow: Sendable, Encodable {
+    public let inputIDs: [Int32]
+    /// Window-local word index per position; -1 for special tokens and whitespace-only tokens.
+    public let wordIDs: [Int]
+    /// Global word index of each window-local word.
+    public let globalWordIndices: [Int]
+    public let width: Int
+}
 
-    typealias Predictor = @Sendable ([Int32], [Int32]) throws -> [Float]
+/// Ettin-17M word-span deletion: byte-level BPE, a multifunction FP16 Core ML encoder (64/128/256 buckets),
+/// a pooled word head with a BIO-CRF decoder, and deterministic boundary repair. Any failure returns the source.
+public actor MiniCleanupEngine {
+    public static let modelID = "ettin-17m-crf-2026-11-21"
+    public static let deletionThreshold = 0.8306745321370569
+    /// Lower cutoff for CRF-predicted spans verified to be exact adjacent or periodic repeats
+    /// (compensates for multi-word joint probability shrinkage while protecting emphasis words).
+    public static let adjacentRepeatThreshold = 0.55
+
+    static let packageName = "ettin17m-multi-fp16.mlpackage"
+    static let headName = "head_and_crf.json"
+    static let tokenizerName = "tokenizer/tokenizer.json"
+    private static let packageSHA256 = "abb792ec250f375725f2b9a5fa5c805b566837ce37edcea6f86d37d60aeee47a"
+    private static let headSHA256 = "9795ac969f649e77c4883bbfc09a3ca49e5c71cdb877c89e18c9b73a7b2231b1"
+    private static let tokenizerSHA256 = "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30"
+
+    /// Returns row-major (width, hiddenSize) hidden states for padded ids and mask.
+    typealias Encoder = @Sendable (_ inputIDs: [Int32], _ attentionMask: [Int32]) throws -> [Float]
 
     private let modelDirectory: URL
+    private let testEncoder: Encoder?
     private var tokenizer: MiniCleanupTokenizer?
-    private var model: MLModel?
+    private var head: MiniCleanupHead?
+    private var encoders: [Int: MLModel] = [:]
     private var compiledModelURL: URL?
-    private let testPredictor: Predictor?
+    private var bpeCache = MiniCleanupTokenizer.Cache()
 
     public init(modelDirectory: URL) {
         self.modelDirectory = modelDirectory
-        self.testPredictor = nil
+        self.testEncoder = nil
     }
 
-    init(tokenizer: MiniCleanupTokenizer, predictor: @escaping Predictor) {
+    init(tokenizer: MiniCleanupTokenizer, head: MiniCleanupHead, encoder: @escaping Encoder) {
         self.modelDirectory = URL(fileURLWithPath: "/")
         self.tokenizer = tokenizer
-        self.testPredictor = predictor
+        self.head = head
+        self.testEncoder = encoder
     }
 
     public func prepare() throws {
-        if tokenizer != nil && (model != nil || testPredictor != nil) { return }
-        let vocabularyURL = modelDirectory.appendingPathComponent("vocab.txt")
-        let vocabularyData = try Data(contentsOf: vocabularyURL)
-        let configURL = modelDirectory.appendingPathComponent("tokenizer-config.json")
-        let packageURL = modelDirectory.appendingPathComponent("mini-fixed256.mlpackage")
-        guard Self.sha256(vocabularyData) == "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
-              Self.sha256(try Data(contentsOf: configURL)) == "7a248d081af1990bbbb20e98f58f07759f13991aec65a97858bdfd593697efc8",
-              try Self.packageSHA256(packageURL) == "6c62bb511b9f639998907e578b062d1932e6c79ad55dea6c94fa47f79edc93f5" else {
+        if tokenizer != nil, head != nil, testEncoder != nil || !encoders.isEmpty { return }
+        let headData = try Data(contentsOf: modelDirectory.appendingPathComponent(Self.headName))
+        let tokenizerData = try Data(contentsOf: modelDirectory.appendingPathComponent(Self.tokenizerName))
+        let packageURL = modelDirectory.appendingPathComponent(Self.packageName)
+        guard Self.sha256(headData) == Self.headSHA256, Self.sha256(tokenizerData) == Self.tokenizerSHA256,
+              try Self.packageSHA256(packageURL) == Self.packageSHA256 else {
             throw MiniCleanupError.unexpectedModelAssets
         }
-        let vocabularyText = String(decoding: vocabularyData, as: UTF8.self)
-        let tokenizer = try MiniCleanupTokenizer(vocabularyText: vocabularyText)
+        let head = try MiniCleanupHead(json: headData)
+        guard head.spanThreshold == Self.deletionThreshold else { throw MiniCleanupError.unexpectedModelAssets }
+        let tokenizer = try MiniCleanupTokenizer(tokenizerJSON: tokenizerData)
         let compiledURL = try MLModel.compileModel(at: packageURL)
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuOnly
-        let model: MLModel
         do {
-            model = try MLModel(contentsOf: compiledURL, configuration: configuration)
+            var encoders: [Int: MLModel] = [:]
+            for width in head.buckets {
+                let configuration = MLModelConfiguration()
+                // CPU-only avoids the ~18-20 ms Neural Engine idle wake penalty between dictations (~0.6 ms warm).
+                configuration.computeUnits = .cpuOnly
+                configuration.functionName = "len\(width)"
+                encoders[width] = try MLModel(contentsOf: compiledURL, configuration: configuration)
+            }
+            // Warm up each bucket function here so the first dictation pays no setup latency.
+            for (width, model) in encoders {
+                let ids = [head.classID, head.separatorID] + Array(repeating: head.paddingID, count: width - 2)
+                let mask = [1, 1] + Array(repeating: Int32(0), count: width - 2)
+                _ = try Self.hiddenStates(model: model, ids: ids, mask: mask, hiddenSize: head.hiddenSize)
+            }
+            self.encoders = encoders
         } catch {
             try? FileManager.default.removeItem(at: compiledURL)
             throw error
         }
         self.tokenizer = tokenizer
-        self.model = model
+        self.head = head
         self.compiledModelURL = compiledURL
     }
 
     public func unload() {
-        model = nil
+        encoders = [:]
         if let compiledModelURL { try? FileManager.default.removeItem(at: compiledModelURL) }
         compiledModelURL = nil
-        if testPredictor == nil { tokenizer = nil }
+        bpeCache = [:]
+        if testEncoder == nil {
+            tokenizer = nil
+            head = nil
+        }
     }
 
     deinit {
@@ -91,96 +132,166 @@ public actor MiniCleanupEngine {
         }
         do {
             try prepare()
-            guard let tokenizer else { throw MiniCleanupError.invalidVocabulary }
-            let words = tokenizer.words(in: source)
+            guard let tokenizer, let head else { throw MiniCleanupError.unexpectedModelAssets }
+            let text = source.precomposedStringWithCanonicalMapping
+            let words = MiniCleanupText.words(in: text)
             guard !words.isEmpty else {
                 return MiniCleanupResult(candidateText: source, finalText: source, fallbackReason: nil,
-                                         elapsedMilliseconds: elapsed(since: start),
-                                         wordScores: [], windows: [])
+                                         elapsedMilliseconds: elapsed(since: start), wordScores: [], windows: [])
             }
-            let windows = try tokenizer.windows(for: words)
-            var sums = Array(repeating: 0.0, count: words.count)
-            var counts = Array(repeating: 0, count: words.count)
-            for window in windows {
-                let ids = window.inputIDs + Array(repeating: tokenizer.paddingID,
-                                                   count: MiniCleanupTokenizer.maxLength - window.inputIDs.count)
-                let mask = window.attentionMask + Array(repeating: 0,
-                                                         count: MiniCleanupTokenizer.maxLength - window.attentionMask.count)
-                let logits = try predict(ids: ids, mask: mask)
-                guard logits.count == MiniCleanupTokenizer.maxLength * 2 else {
-                    throw MiniCleanupError.invalidModelOutput
-                }
-                guard logits.prefix(window.inputIDs.count * 2).allSatisfy(\.isFinite) else {
-                    throw MiniCleanupError.invalidModelOutput
-                }
-                for (wordIndex, position) in window.firstPositions {
-                    let keepLogit = Double(logits[position * 2])
-                    let deleteLogit = Double(logits[position * 2 + 1])
-                    guard keepLogit.isFinite && deleteLogit.isFinite else {
-                        throw MiniCleanupError.invalidModelOutput
-                    }
-                    let probability = 1 / (1 + exp(keepLogit - deleteLogit))
-                    guard probability.isFinite else { throw MiniCleanupError.invalidModelOutput }
-                    sums[wordIndex] += probability
-                    counts[wordIndex] += 1
+            let tokens = tokenizer.encode(text, cache: &bpeCache)
+            let windows = try Self.windows(tokens: tokens, words: words, head: head)
+            let spans = try decodedSpans(windows: windows, words: words, head: head)
+            let wordTexts = words.map(\.text)
+            var probabilities = [Double](repeating: 0, count: words.count)
+            var deleted = Set<Int>()
+            for span in spans {
+                for index in span.range { probabilities[index] = span.probability }
+                let qualifies = span.probability >= head.spanThreshold
+                    || (span.probability >= Self.adjacentRepeatThreshold
+                        && MiniCleanupText.isSafeAdjacentRepeat(words: wordTexts, span: span.range))
+                if qualifies {
+                    for index in span.range { deleted.insert(index) }
                 }
             }
-            guard counts.allSatisfy({ $0 > 0 }) else { throw MiniCleanupError.missingPrediction }
-            let probabilities = zip(sums, counts).map { $0 / Double($1) }
-            let candidate = Self.reconstruct(source: source, words: words,
-                                             delete: probabilities.map { $0 >= Self.deletionThreshold })
+            let candidate = deleted.isEmpty ? source : MiniCleanupBoundaryRepair.apply(source: text, deleting: deleted)
             return MiniCleanupResult(candidateText: candidate, finalText: candidate, fallbackReason: nil,
                                      elapsedMilliseconds: elapsed(since: start),
                                      wordScores: zip(words, probabilities).map { ($0.text, $1) }, windows: windows)
         } catch {
-            return MiniCleanupResult(candidateText: nil, finalText: source,
-                                     fallbackReason: String(describing: error),
-                                     elapsedMilliseconds: elapsed(since: start),
-                                     wordScores: nil, windows: [])
+            return MiniCleanupResult(candidateText: nil, finalText: source, fallbackReason: String(describing: error),
+                                     elapsedMilliseconds: elapsed(since: start), wordScores: nil, windows: [])
         }
     }
 
-    static func reconstruct(source: String, words: [MiniCleanupWord], delete: [Bool]) -> String {
-        guard words.count == delete.count, let first = words.first, let last = words.last else { return source }
-        let kept = words.indices.filter { !delete[$0] }
-        guard let firstKept = kept.first else {
-            return String(source[..<first.range.lowerBound]) + String(source[last.range.upperBound...])
+    /// Splits content tokens into overlapping windows and assigns each token to the word containing its anchor.
+    static func windows(tokens: [MiniCleanupToken], words: [MiniCleanupWord],
+                        head: MiniCleanupHead) throws -> [MiniCleanupWindow] {
+        guard !tokens.isEmpty, tokens.allSatisfy({ $0.id >= 0 }) else { throw MiniCleanupError.missingPrediction }
+        let wordStarts = words.map(\.utf16Range.lowerBound)
+        let tokenWords: [Int] = tokens.map { token in
+            guard token.anchor >= 0 else { return -1 }
+            var low = 0, high = wordStarts.count  // bisect_right(starts, anchor) - 1
+            while low < high {
+                let middle = (low + high) / 2
+                if wordStarts[middle] <= token.anchor { low = middle + 1 } else { high = middle }
+            }
+            let index = low - 1
+            return index >= 0 && token.anchor < words[index].utf16Range.upperBound ? index : -1
         }
-        var result = String(source[..<first.range.lowerBound])
-        result += words[firstKept].text
-        for index in kept.dropFirst() {
-            result += source[words[index - 1].range.upperBound..<words[index].range.lowerBound]
-            result += words[index].text
+        let contentLength = head.maxLength - 2
+        var windows: [MiniCleanupWindow] = []
+        var localIndexOf = [Int](repeating: -1, count: words.count)
+        var begin = 0
+        while true {
+            let end = min(begin + contentLength, tokens.count)
+            var ids: [Int32] = [head.classID]
+            var localIDs: [Int] = [-1]
+            var present: [Int] = []
+            for index in begin..<end {
+                ids.append(tokens[index].id)
+                let word = tokenWords[index]
+                guard word >= 0 else { localIDs.append(-1); continue }
+                if localIndexOf[word] < 0 {
+                    localIndexOf[word] = present.count
+                    present.append(word)
+                }
+                localIDs.append(localIndexOf[word])
+            }
+            for word in present { localIndexOf[word] = -1 }
+            ids.append(head.separatorID)
+            localIDs.append(-1)
+            if !present.isEmpty {
+                guard let width = head.buckets.first(where: { $0 >= ids.count }) else {
+                    throw MiniCleanupError.missingPrediction
+                }
+                windows.append(MiniCleanupWindow(inputIDs: ids, wordIDs: localIDs, globalWordIndices: present,
+                                                 width: width))
+            }
+            if end >= tokens.count { break }
+            begin += contentLength - head.stride
         }
-        result += source[last.range.upperBound...]
-        return result
+        return windows
     }
 
-    private func predict(ids: [Int32], mask: [Int32]) throws -> [Float] {
-        if let testPredictor { return try testPredictor(ids, mask) }
-        guard let model else { throw MiniCleanupError.invalidModelOutput }
-        let idsArray = try MLMultiArray(shape: [1, 256], dataType: .int32)
-        let maskArray = try MLMultiArray(shape: [1, 256], dataType: .int32)
-        let idsPointer = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: 256)
-        let maskPointer = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: 256)
-        for position in 0..<256 {
-            idsPointer[position] = ids[position]
-            maskPointer[position] = mask[position]
+    /// Averages each word's emissions across windows, then decodes Viterbi spans with exact marginal probabilities.
+    private func decodedSpans(windows: [MiniCleanupWindow], words: [MiniCleanupWord],
+                              head: MiniCleanupHead) throws -> [(range: Range<Int>, probability: Double)] {
+        let features = MiniCleanupText.features(for: words.map(\.text))
+        var sums = [Double](repeating: 0, count: words.count * 3)
+        var counts = [Double](repeating: 0, count: words.count)
+        for window in windows {
+            let padding = window.width - window.inputIDs.count
+            let ids = window.inputIDs + Array(repeating: head.paddingID, count: padding)
+            let mask = Array(repeating: Int32(1), count: window.inputIDs.count) + Array(repeating: 0, count: padding)
+            let hidden = try hiddenStates(ids: ids, mask: mask, head: head)
+            guard hidden.count == window.width * head.hiddenSize else { throw MiniCleanupError.invalidModelOutput }
+            let emissions = head.wordEmissions(hidden: hidden, localWordIDs: window.wordIDs,
+                                               features: window.globalWordIndices.map { features[$0] })
+            guard emissions.allSatisfy(\.isFinite) else { throw MiniCleanupError.invalidModelOutput }
+            for (local, word) in window.globalWordIndices.enumerated() {
+                for tag in 0..<3 { sums[word * 3 + tag] += Double(emissions[local * 3 + tag]) }
+                counts[word] += 1
+            }
         }
-        let input = try MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: idsArray),
-            "attention_mask": MLFeatureValue(multiArray: maskArray),
-        ])
-        let prediction = try model.prediction(from: input)
-        guard let logits = prediction.featureValue(for: "logits")?.multiArrayValue,
-              logits.dataType == .float32, logits.shape.map(\.intValue) == [1, 256, 2] else {
+        guard !counts.contains(0) else { throw MiniCleanupError.missingPrediction }
+        let spans = head.decodedSpans(sums.indices.map { sums[$0] / counts[$0 / 3] })
+        guard spans.allSatisfy({ $0.probability.isFinite }) else {
             throw MiniCleanupError.invalidModelOutput
         }
-        let pointer = logits.dataPointer.bindMemory(to: Float.self, capacity: 512)
-        let tokenStride = logits.strides[1].intValue
-        let classStride = logits.strides[2].intValue
-        return (0..<256).flatMap { position in
-            [pointer[position * tokenStride], pointer[position * tokenStride + classStride]]
+        return spans
+    }
+
+    private func hiddenStates(ids: [Int32], mask: [Int32], head: MiniCleanupHead) throws -> [Float] {
+        if let testEncoder { return try testEncoder(ids, mask) }
+        guard let model = encoders[ids.count] else { throw MiniCleanupError.invalidModelOutput }
+        return try Self.hiddenStates(model: model, ids: ids, mask: mask, hiddenSize: head.hiddenSize)
+    }
+
+    /// Runs one fixed-width encoder function and returns contiguous Float32 (width, hiddenSize) states.
+    private static func hiddenStates(model: MLModel, ids: [Int32], mask: [Int32], hiddenSize: Int) throws -> [Float] {
+        let width = ids.count
+        // Core ML autoreleases its output buffers; drain them per prediction since dictation has no pool here.
+        return try autoreleasepool {
+            let idsArray = try MLMultiArray(shape: [1, NSNumber(value: width)], dataType: .int32)
+            let maskArray = try MLMultiArray(shape: [1, NSNumber(value: width)], dataType: .int32)
+            let idsPointer = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: width)
+            let maskPointer = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: width)
+            for position in 0..<width {
+                idsPointer[position] = ids[position]
+                maskPointer[position] = mask[position]
+            }
+            let input = try MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": MLFeatureValue(multiArray: idsArray),
+                "attention_mask": MLFeatureValue(multiArray: maskArray),
+            ])
+            let prediction = try model.prediction(from: input)
+            guard let states = prediction.featureValue(for: "last_hidden_state")?.multiArrayValue,
+                  states.shape.map(\.intValue) == [1, width, hiddenSize] else {
+                throw MiniCleanupError.invalidModelOutput
+            }
+            let rowStride = states.strides[1].intValue
+            let columnStride = states.strides[2].intValue
+            var result = [Float](repeating: 0, count: width * hiddenSize)
+            switch states.dataType {
+            case .float32:
+                let pointer = states.dataPointer.assumingMemoryBound(to: Float.self)
+                for row in 0..<width {
+                    for column in 0..<hiddenSize {
+                        result[row * hiddenSize + column] = pointer[row * rowStride + column * columnStride]
+                    }
+                }
+            case .float16:
+                let pointer = states.dataPointer.assumingMemoryBound(to: Float16.self)
+                for row in 0..<width {
+                    for column in 0..<hiddenSize {
+                        result[row * hiddenSize + column] = Float(pointer[row * rowStride + column * columnStride])
+                    }
+                }
+            default:
+                throw MiniCleanupError.invalidModelOutput
+            }
+            return result
         }
     }
 
@@ -194,6 +305,7 @@ public actor MiniCleanupEngine {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// SHA-256 over each regular file's package-relative path and bytes, in sorted path order.
     private static func packageSHA256(_ packageURL: URL) throws -> String {
         guard let enumerator = FileManager.default.enumerator(at: packageURL,
                                                                includingPropertiesForKeys: [.isRegularFileKey]) else {

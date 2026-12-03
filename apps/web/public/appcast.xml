@@ -3,6 +3,25 @@
     <channel>
         <title>ShoutOut</title>
         <item>
+            <title>0.3.7</title>
+            <pubDate>Wed, 02 Dec 2026 18:05:40 -0800</pubDate>
+            <link>https://shoutout.sh</link>
+            <sparkle:fullReleaseNotesLink>https://shoutout.sh/version-history</sparkle:fullReleaseNotesLink>
+            <sparkle:version>28</sparkle:version>
+            <sparkle:shortVersionString>0.3.7</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <sparkle:releaseNotesLink>https://downloads.shoutout.sh/releases/ShoutOut-0.3.7.md</sparkle:releaseNotesLink>
+            <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut-0.3.7.dmg" length="53802517" type="application/octet-stream" sparkle:edSignature="FMaYYy+vY3v9NfAWw8rFUexoliP3OCqNkkAKG5Q8BaRMlLazTdLioSmfumMQY2vAzpN1Azgr58XugWhcC7AKBQ=="/>
+            <sparkle:deltas>
+                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut28-27.delta" sparkle:deltaFrom="27" length="32027766" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="gD/JtU6Y1ixcQl6NeHABJGbDF3Kt+hryXYBizlWMccZEdhEePkB0Yolu0ycazkfPyfcygNJP730RMvnzBbacAg=="/>
+                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut28-26.delta" sparkle:deltaFrom="26" length="32170878" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="isRU/zukMUd83FKcF4/1w/a8Cyh6jfT0TN/dN4JJthegOJ7xyLsX7rpUq3KFQP7qm/iR+GaVg+x2NcN0aLVJCg=="/>
+                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut28-25.delta" sparkle:deltaFrom="25" length="32344942" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="cDpvM6/WgK4KrvBBlLFHbJ+nBZkXcjpzFRWTFhPgLnFVr+iq2cCFAAHS52WKSVBNGfZo4JAAmfUw2Q1kXSxNAg=="/>
+                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut28-24.delta" sparkle:deltaFrom="24" length="32430222" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="M2vuCrI1TWHQDZ39kEZmH3CDa3iPyOGaX0ViQWEjo62AkMYr2fCFdAAuiGl+gZFDvdKDtN09RbxBFiolzwfvAQ=="/>
+                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut28-23.delta" sparkle:deltaFrom="23" length="33034650" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="4A8AiWH8LTSy3MstR+pSXfW8cyyJ4+UQcFSeH9sc8EwQ+Va37KE/yD9tdR5Y3yzDrl6Wj8F/Cp/hOijxEeBOBg=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>0.3.6</title>
             <pubDate>Tue, 10 Nov 2026 19:10:20 -0800</pubDate>
             <link>https://shoutout.sh</link>
@@ -11,7 +30,6 @@
             <sparkle:shortVersionString>0.3.6</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <sparkle:releaseNotesLink>https://downloads.shoutout.sh/releases/ShoutOut-0.3.6.md</sparkle:releaseNotesLink>
             <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut-0.3.6.dmg" length="63897400" type="application/octet-stream" sparkle:edSignature="9rAEf0pXqZhhEoqPM8barLtZw6VoLOtNDufkSV4F6w/c4s14DuII6bSNtW1OPkyF1WUbDFk1WZgSkUYoSS9xBg=="/>
             <sparkle:deltas>
                 <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut27-26.delta" sparkle:deltaFrom="26" length="1376442" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="7jsC8Ogy5GCBSaDOdI/OozcOiajh74IMsQdUNCP+2jyZIpV9O8FY78hZl4hbPjoOlIp0wL2qCkd4I28VNIqjDA=="/>
@@ -70,21 +88,6 @@
                 <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut24-23.delta" sparkle:deltaFrom="23" length="1974494" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="z+IVNppjcSZYsaX99/xz8WBVaWZGWldOsSUx/GTBh27nykgrvYu+PTaKa5TcvnJrKHV/oKtBb4EOkVf5O62oAA=="/>
                 <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut24-22.delta" sparkle:deltaFrom="22" length="2014394" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="y1kMOGmrkTgDwVn61BlNib4++81lj8kJ4Xz3ThScE6r6kXoaFOALJ+KF9psn7T5z9GAHhMza4nNNDzownZD3DQ=="/>
                 <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut24-21.delta" sparkle:deltaFrom="21" length="2319862" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="YHos+FVHRm2VoLEg5KQAFOibpjlbMU184sc7s/Ufu2e76nhRrU27ayyzVvBlcNu0b2HTnH6u7oEjnO9jRzUYAw=="/>
-            </sparkle:deltas>
-        </item>
-        <item>
-            <title>0.3.2</title>
-            <pubDate>Fri, 23 Oct 2026 10:42:05 -0700</pubDate>
-            <link>https://shoutout.sh</link>
-            <sparkle:fullReleaseNotesLink>https://shoutout.sh/version-history</sparkle:fullReleaseNotesLink>
-            <sparkle:version>23</sparkle:version>
-            <sparkle:shortVersionString>0.3.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut-0.3.2.dmg" length="63745734" type="application/octet-stream" sparkle:edSignature="hR3HtKfgdf6KdsncDGWV8xbki2mIv69YvznqbTUL3wgyuyNJrzko/1zPVY9OR2Kin2/Ob3DuQtr/vnBDwy/mBg=="/>
-            <sparkle:deltas>
-                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut23-22.delta" sparkle:deltaFrom="22" length="1265938" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="rLlYzS2QpTlJRMZ3tP/12XYnsaHIu/ejCNO1pK0B7mXoYIr+xYIxsJTIziMPu5v8gAXgtdmaJGyok0hktYpcCw=="/>
-                <enclosure url="https://downloads.shoutout.sh/releases/ShoutOut23-21.delta" sparkle:deltaFrom="21" length="1627310" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="49qnedoP+jZKfGNYlbYdH0gGAXrPppr+u6nMEe8dUnrVGWZhGn5m9cnD2raDL8kGfupPa1pq5MSBAxR2SjspBg=="/>
             </sparkle:deltas>
         </item>
     </channel>

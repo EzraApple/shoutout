@@ -1,15 +1,15 @@
 ShoutOut Mini cleanup model
 
-Based on Google BERT Mini:
-https://huggingface.co/google/bert_uncased_L-4_H-256_A-4
-Base revision: 387825ce42dbb39b87911cdf8e383ee3b25184f8
-Upstream model card license: Apache-2.0.
-A copy of the Apache License 2.0 is included in this folder.
+Based on Ettin Encoder 17M by Johns Hopkins University CLSP:
+https://huggingface.co/jhu-clsp/ettin-encoder-17m
+Upstream model card license: CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).
 
-ShoutOut modifications (2026): fine-tuned model weights and a two-label
-KEEP/DELETE classification head, exported to fixed-length Core ML inference.
-The model is not the unchanged Google checkpoint.
+ShoutOut modifications (2026): fine-tuned encoder weights, a pooled word
+head with a BIO-CRF span-deletion decoder, and FP16 Core ML export with
+64/128/256-token functions. The model is not the unchanged Ettin checkpoint,
+and its authors do not endorse ShoutOut.
 
-Reference: Iulia Turc, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova.
-Well-Read Students Learn Better: On the Importance of Pre-training Compact
-Models (2019), https://arxiv.org/abs/1908.08962.
+Reference: Orion Weller, Kathryn Ricci, Marc Marone, Antoine Chaffin, Dawn
+Lawrie, and Benjamin Van Durme. Seq vs Seq: An Open Suite of Paired Encoders
+and Decoders (2025), https://arxiv.org/abs/2507.11412.
